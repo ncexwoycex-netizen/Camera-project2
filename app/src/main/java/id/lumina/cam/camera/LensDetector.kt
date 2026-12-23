@@ -7,8 +7,16 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-/** Satu lensa belakang: ID kamera, panjang fokus setara 35 mm, dan apakah ID bisa dibuka langsung. */
-data class LensInfo(val cameraId: String, val mm: Int, val openable: Boolean)
+/**
+ * Satu lensa belakang: ID kamera, panjang fokus setara 35 mm, apakah ID bisa dibuka langsung,
+ * dan (jika lensa fisik) ID kamera logis yang memuatnya.
+ */
+data class LensInfo(
+    val cameraId: String,
+    val mm: Int,
+    val openable: Boolean,
+    val parentId: String? = null,
+)
 
 object LensDetector {
 
@@ -21,11 +29,11 @@ object LensDetector {
         for (id in mgr.cameraIdList) {
             val ch = try { mgr.getCameraCharacteristics(id) } catch (e: Exception) { continue }
             if (ch.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
-            mmOf(ch)?.let { found += LensInfo(id, it, true) }
+            mmOf(ch)?.let { found += LensInfo(id, it, true, null) }
             for (pid in ch.physicalCameraIds) {
                 if (found.any { it.cameraId == pid }) continue
                 val pch = try { mgr.getCameraCharacteristics(pid) } catch (e: Exception) { continue }
-                mmOf(pch)?.let { found += LensInfo(pid, it, pid in topIds) }
+                mmOf(pch)?.let { found += LensInfo(pid, it, pid in topIds, id) }
             }
         }
 
