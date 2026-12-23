@@ -9,7 +9,8 @@ import android.util.Size
 import android.view.View
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -99,6 +100,26 @@ enum class Mode(val label: String) {
 private enum class OpenPanel { None, Flash, Look, Bokeh, Aperture }
 
 private val PORTRAIT_MM = listOf(23, 35, 50, 85, 100)
+
+/**
+ * Pembungkus AnimatedVisibility tanpa receiver. Dipakai agar pemanggilan di dalam Box yang berada
+ * di dalam Column tidak salah memilih versi ColumnScope.AnimatedVisibility.
+ */
+@Composable
+private fun Visible(
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+    enter: EnterTransition = fadeIn(),
+    exit: ExitTransition = fadeOut(),
+    content: @Composable () -> Unit,
+) {
+    androidx.compose.animation.AnimatedVisibility(
+        visible = visible,
+        modifier = modifier,
+        enter = enter,
+        exit = exit,
+    ) { content() }
+}
 
 private fun hasCameraPermission(ctx: android.content.Context) =
     ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -195,7 +216,7 @@ private fun CameraContent() {
                 engine.zoomToMm(lens.mm, lenses)
             }
         }
-        val note = when {
+        val note: String? = when {
             res.message != null -> res.message
             lens != null && !res.lensOk -> "Lensa ${lens.mm} mm tidak bisa dibuka lewat ID, memakai zoom"
             mode == Mode.Foto && hdr && res.hdr == HdrMode.Perangkat -> "HDR perangkat aktif"
@@ -349,7 +370,7 @@ private fun CameraContent() {
             // kilatan putih saat memotret
             Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = flashAlpha)))
 
-            AnimatedVisibility(
+            Visible(
                 visible = message != null,
                 modifier = Modifier.align(Alignment.TopCenter).padding(top = 12.dp),
                 enter = fadeIn(tween(160)) + slideInVertically(tween(200)) { -it },
@@ -366,7 +387,7 @@ private fun CameraContent() {
                 )
             }
 
-            AnimatedVisibility(
+            Visible(
                 visible = ai && aiScene != null,
                 modifier = Modifier.align(Alignment.TopEnd).padding(10.dp),
                 enter = fadeIn(tween(200)),
@@ -385,7 +406,7 @@ private fun CameraContent() {
                 )
             }
 
-            AnimatedVisibility(
+            Visible(
                 visible = panel == OpenPanel.Flash,
                 modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
                 enter = fadeIn(tween(160)) + slideInVertically(tween(200)) { -it / 2 },
@@ -403,26 +424,26 @@ private fun CameraContent() {
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                AnimatedVisibility(
+                Visible(
                     visible = panel == OpenPanel.Look,
                     enter = fadeIn(tween(180)) + expandVertically(tween(220)),
                     exit = fadeOut(tween(120)) + shrinkVertically(tween(160)),
                 ) { LookTray(look) { look = it } }
 
-                AnimatedVisibility(
+                Visible(
                     visible = panel == OpenPanel.Bokeh,
                     enter = fadeIn(tween(180)) + expandVertically(tween(220)),
                     exit = fadeOut(tween(120)) + shrinkVertically(tween(160)),
                 ) { BokehTray(shape) { shape = it } }
 
                 val trayOpen = panel == OpenPanel.Look || panel == OpenPanel.Bokeh
-                AnimatedVisibility(
+                Visible(
                     visible = !trayOpen,
                     enter = fadeIn(tween(200)),
                     exit = fadeOut(tween(100)),
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        AnimatedVisibility(
+                        Visible(
                             visible = mode == Mode.Potret && panel == OpenPanel.Aperture,
                             enter = fadeIn(tween(180)) + expandVertically(tween(200)),
                             exit = fadeOut(tween(120)) + shrinkVertically(tween(160)),
@@ -434,7 +455,7 @@ private fun CameraContent() {
                                     LensRow(lensValues, lensSelected, onLensSelect)
                                 }
                             }
-                            AnimatedVisibility(
+                            Visible(
                                 visible = mode == Mode.Potret,
                                 modifier = Modifier.align(Alignment.BottomEnd),
                                 enter = fadeIn(tween(200)) + slideInVertically(tween(220)) { it / 2 },
