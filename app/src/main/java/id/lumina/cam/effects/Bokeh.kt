@@ -10,6 +10,9 @@ import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmentation
+import com.google.mlkit.vision.segmentation.subject.SubjectSegmenterOptions
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -31,12 +34,15 @@ enum class BokehShape(val label: String) {
 data class PortraitCfg(val shape: BokehShape, val strength: Float)
 
 /**
- * Mode Potret: pisahkan orang dari latar (ML Kit), buramkan latar,
- * lalu gambar titik cahaya berbentuk sesuai gaya bokeh di area latar yang terang.
+ * Mode Potret:
+ * 1. pisahkan subjek (orang, hewan, benda) dari latar,
+ * 2. buramkan latar dengan blur halus,
+ * 3. gambar titik cahaya berbentuk sesuai gaya bokeh pada area latar yang terang,
+ * 4. gabungkan kembali.
  */
 object PortraitProcessor {
 
-    private val segmenter by lazy {
+    private val selfie by lazy {
         Segmentation.getClient(
             SelfieSegmenterOptions.Builder()
                 .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
@@ -45,99 +51,195 @@ object PortraitProcessor {
     }
 
     fun process(src: Bitmap, strength: Float, shape: BokehShape): Bitmap {
-        val maxSide = 1600
+        val maxSide = 1280
         val scale = min(1f, maxSide / max(src.width, src.height).toFloat())
         val base: Bitmap =
             if (scale < 1f) Bitmap.createScaledBitmap(src, (src.width * scale).toInt(), (src.height * scale).toInt(), true)
             else src.copy(Bitmap.Config.ARGB_8888, true)
         val w = base.width
         val h = base.height
+        val n = w * h
+        val sharp = IntArray(n)
+        base.getPixels(sharp, 0, w, 0, 0, w, h)
 
-        val mask = try {
-            Tasks.await(segmenter.process(InputImage.fromBitmap(base, 0)))
-        } catch (e: Exception) {
-            return base
+        // topeng subjek, tepinya dihaluskan agar tidak bergerigi
+        val raw = subjectMask(base)
+        var fm = IntArray(n) {
+            val v = (raw[it].coerceIn(0f, 1f) * 255f).toInt()
+            (255 shl 24) or (v shl 16) or (v shl 8) or v
         }
-        val mw = mask.width
-        val mh = mask.height
-        val bb = mask.buffer
-        bb.rewind()
-        val mArr = FloatArray(mw * mh)
-        for (i in mArr.indices) mArr[i] = bb.getFloat()
-
-        fun maskAt(x: Int, y: Int): Float {
-            val mx = (x * mw / w).coerceIn(0, mw - 1)
-            val my = (y * mh / h).coerceIn(0, mh - 1)
-            val m = mArr[my * mw + mx]
-            // haluskan tepi
-            val t = ((m - 0.2f) / 0.6f).coerceIn(0f, 1f)
-            return t * t * (3f - 2f * t)
+        val featherR = max(2, max(w, h) / 220)
+        repeat(2) { fm = boxBlur(fm, w, h, featherR) }
+        val m = FloatArray(n) {
+            val t = (((fm[it] and 255) / 255f) - 0.15f) / 0.7f
+            val c = t.coerceIn(0f, 1f)
+            c * c * (3f - 2f * c)
         }
 
-        val blurred = blur(base, strength)
+        // latar buram (3 kali blur kotak = hampir sama dengan blur gaussian)
+        val radius = max(3, (max(w, h) * (0.004f + 0.022f * strength)).toInt())
+        var soft = sharp
+        repeat(3) { soft = boxBlur(soft, w, h, radius) }
+        val softBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        softBmp.setPixels(soft, 0, w, 0, 0, w, h)
 
-        // titik cahaya di latar
-        val canvas = Canvas(blurred)
-        val step = max(8, max(w, h) / 48)
-        val radius = step * (0.45f + 0.9f * strength)
+        // titik cahaya bokeh di latar
+        val canvas = Canvas(softBmp)
+        val step = max(10, max(w, h) / 45)
+        val r = step * (0.45f + 0.9f * strength)
         var count = 0
-        var y = step / 2
-        while (y < h && count < 700) {
-            var x = step / 2
-            while (x < w && count < 700) {
-                if (maskAt(x, y) < 0.3f) {
-                    val c = base.getPixel(x, y)
-                    val luma = 0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)
-                    if (luma > 215f) {
-                        val tangent = Math.toDegrees(
-                            atan2((y - h / 2f).toDouble(), (x - w / 2f).toDouble())
-                        ).toFloat() + 90f
-                        drawShape(canvas, shape, x.toFloat(), y.toFloat(), radius, c, tangent)
-                        count++
+        var cy = 0
+        while (cy < h && count < 500) {
+            var cx = 0
+            while (cx < w && count < 500) {
+                var bestL = 0f
+                var bx = -1
+                var by = -1
+                for (j in 0..2) for (i in 0..2) {
+                    val x = min(w - 1, cx + (i * step) / 3 + step / 6)
+                    val y = min(h - 1, cy + (j * step) / 3 + step / 6)
+                    val p = sharp[y * w + x]
+                    val l = 0.299f * Color.red(p) + 0.587f * Color.green(p) + 0.114f * Color.blue(p)
+                    if (l > bestL && m[y * w + x] < 0.3f) {
+                        bestL = l
+                        bx = x
+                        by = y
                     }
                 }
-                x += step
+                if (bx >= 0 && bestL > 205f) {
+                    val tangent = Math.toDegrees(
+                        atan2((by - h / 2f).toDouble(), (bx - w / 2f).toDouble())
+                    ).toFloat() + 90f
+                    drawShape(canvas, shape, bx.toFloat(), by.toFloat(), r, sharp[by * w + bx], tangent)
+                    count++
+                }
+                cx += step
             }
-            y += step
+            cy += step
         }
+        val withBokeh = IntArray(n)
+        softBmp.getPixels(withBokeh, 0, w, 0, 0, w, h)
 
-        // gabungkan: orang tajam, latar buram
-        val sharp = IntArray(w * h)
-        val soft = IntArray(w * h)
-        base.getPixels(sharp, 0, w, 0, 0, w, h)
-        blurred.getPixels(soft, 0, w, 0, 0, w, h)
-        val out = IntArray(w * h)
-        for (yy in 0 until h) {
-            for (xx in 0 until w) {
-                val i = yy * w + xx
-                val m = maskAt(xx, yy)
-                val a = sharp[i]
-                val b = soft[i]
-                val r = (Color.red(a) * m + Color.red(b) * (1f - m)).toInt()
-                val g = (Color.green(a) * m + Color.green(b) * (1f - m)).toInt()
-                val bl = (Color.blue(a) * m + Color.blue(b) * (1f - m)).toInt()
-                out[i] = Color.rgb(r, g, bl)
-            }
+        // gabungkan: subjek tajam, latar buram
+        val out = IntArray(n)
+        for (i in 0 until n) {
+            val a = sharp[i]
+            val b = withBokeh[i]
+            val mm = m[i]
+            val rr = (Color.red(a) * mm + Color.red(b) * (1f - mm)).toInt()
+            val gg = (Color.green(a) * mm + Color.green(b) * (1f - mm)).toInt()
+            val bl = (Color.blue(a) * mm + Color.blue(b) * (1f - mm)).toInt()
+            out[i] = Color.rgb(rr, gg, bl)
         }
         val result = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         result.setPixels(out, 0, w, 0, 0, w, h)
         return result
     }
 
-    private fun blur(src: Bitmap, strength: Float): Bitmap {
-        val k = (6 + strength * 34).toInt().coerceAtLeast(2)
-        val sw = max(2, src.width / k)
-        val sh = max(2, src.height / k)
-        var cur = Bitmap.createScaledBitmap(src, sw, sh, true)
-        while (cur.width < src.width) {
-            val nw = min(src.width, cur.width * 2)
-            val nh = min(src.height, cur.height * 2)
-            cur = Bitmap.createScaledBitmap(cur, nw, nh, true)
+    /** Topeng subjek 0..1 berukuran w*h. Mencoba beberapa cara, terakhir fokus elips di tengah. */
+    private fun subjectMask(bmp: Bitmap): FloatArray {
+        val w = bmp.width
+        val h = bmp.height
+        val n = w * h
+
+        // 1) subjek umum: orang, hewan, benda
+        try {
+            val opts = SubjectSegmenterOptions.Builder().enableForegroundConfidenceMask().build()
+            val res = Tasks.await(
+                SubjectSegmentation.getClient(opts).process(InputImage.fromBitmap(bmp, 0)),
+                25, TimeUnit.SECONDS
+            )
+            val buf = res.foregroundConfidenceMask
+            if (buf != null && buf.capacity() >= n) {
+                val arr = FloatArray(n)
+                buf.rewind()
+                buf.get(arr, 0, n)
+                if (arr.average() > 0.02) return arr
+            }
+        } catch (e: Throwable) {
+            // lanjut ke cara berikutnya
         }
-        if (cur.width != src.width || cur.height != src.height) {
-            cur = Bitmap.createScaledBitmap(cur, src.width, src.height, true)
+
+        // 2) cadangan: segmentasi selfie (khusus orang)
+        try {
+            val mask = Tasks.await(selfie.process(InputImage.fromBitmap(bmp, 0)), 15, TimeUnit.SECONDS)
+            val mw = mask.width
+            val mh = mask.height
+            val bb = mask.buffer
+            bb.rewind()
+            val rawM = FloatArray(mw * mh)
+            for (i in rawM.indices) rawM[i] = bb.getFloat()
+            if (rawM.average() > 0.02) {
+                val arr = FloatArray(n)
+                for (y in 0 until h) {
+                    val my = (y * mh / h).coerceIn(0, mh - 1)
+                    for (x in 0 until w) {
+                        val mx = (x * mw / w).coerceIn(0, mw - 1)
+                        arr[y * w + x] = rawM[my * mw + mx]
+                    }
+                }
+                return arr
+            }
+        } catch (e: Throwable) {
+            // lanjut
         }
-        return cur.copy(Bitmap.Config.ARGB_8888, true)
+
+        // 3) cadangan terakhir: fokus elips di tengah
+        val arr = FloatArray(n)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val dx = (x - w / 2f) / (w * 0.32f)
+                val dy = (y - h * 0.52f) / (h * 0.30f)
+                arr[y * w + x] = (1.6f - (dx * dx + dy * dy)).coerceIn(0f, 1f)
+            }
+        }
+        return arr
+    }
+
+    private fun boxBlur(src: IntArray, w: Int, h: Int, r: Int): IntArray {
+        val tmp = IntArray(w * h)
+        val out = IntArray(w * h)
+        val div = 2 * r + 1
+        for (y in 0 until h) {
+            val row = y * w
+            var sr = 0
+            var sg = 0
+            var sb = 0
+            for (i in -r..r) {
+                val p = src[row + i.coerceIn(0, w - 1)]
+                sr += (p shr 16) and 255
+                sg += (p shr 8) and 255
+                sb += p and 255
+            }
+            for (x in 0 until w) {
+                tmp[row + x] = (255 shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                val add = src[row + (x + r + 1).coerceAtMost(w - 1)]
+                val sub = src[row + (x - r).coerceAtLeast(0)]
+                sr += ((add shr 16) and 255) - ((sub shr 16) and 255)
+                sg += ((add shr 8) and 255) - ((sub shr 8) and 255)
+                sb += (add and 255) - (sub and 255)
+            }
+        }
+        for (x in 0 until w) {
+            var sr = 0
+            var sg = 0
+            var sb = 0
+            for (i in -r..r) {
+                val p = tmp[i.coerceIn(0, h - 1) * w + x]
+                sr += (p shr 16) and 255
+                sg += (p shr 8) and 255
+                sb += p and 255
+            }
+            for (y in 0 until h) {
+                out[y * w + x] = (255 shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                val add = tmp[(y + r + 1).coerceAtMost(h - 1) * w + x]
+                val sub = tmp[(y - r).coerceAtLeast(0) * w + x]
+                sr += ((add shr 16) and 255) - ((sub shr 16) and 255)
+                sg += ((add shr 8) and 255) - ((sub shr 8) and 255)
+                sb += (add and 255) - (sub and 255)
+            }
+        }
+        return out
     }
 
     private fun drawShape(c: Canvas, shape: BokehShape, cx: Float, cy: Float, r: Float, color: Int, tangent: Float) {
@@ -147,25 +249,25 @@ object PortraitProcessor {
         val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
         when (shape) {
             BokehShape.Klasik -> {
-                fill.color = argb(95)
+                fill.color = argb(110)
                 c.drawCircle(cx, cy, r, fill)
-                line.color = argb(170)
+                line.color = argb(190)
                 line.strokeWidth = r * 0.12f
                 c.drawCircle(cx, cy, r * 0.94f, line)
             }
             BokehShape.Lembut -> {
-                fill.color = argb(70)
+                fill.color = argb(90)
                 c.drawCircle(cx, cy, r, fill)
             }
             BokehShape.Cincin -> {
-                fill.color = argb(30)
+                fill.color = argb(35)
                 c.drawCircle(cx, cy, r, fill)
-                line.color = argb(200)
+                line.color = argb(210)
                 line.strokeWidth = r * 0.25f
                 c.drawCircle(cx, cy, r * 0.85f, line)
             }
             BokehShape.Kilau -> {
-                fill.color = argb(80)
+                fill.color = argb(95)
                 c.drawCircle(cx, cy, r * 0.8f, fill)
                 line.color = Color.argb(150, 255, 244, 214)
                 line.strokeWidth = r * 0.08f
@@ -176,16 +278,16 @@ object PortraitProcessor {
             BokehShape.Pusaran -> {
                 c.save()
                 c.rotate(tangent, cx, cy)
-                fill.color = argb(95)
+                fill.color = argb(110)
                 c.drawOval(RectF(cx - r, cy - r * 0.55f, cx + r, cy + r * 0.55f), fill)
                 c.restore()
             }
             BokehShape.Hati -> {
-                fill.color = argb(130)
+                fill.color = argb(150)
                 c.drawPath(heart(cx, cy, r), fill)
             }
             BokehShape.Bintang -> {
-                fill.color = argb(130)
+                fill.color = argb(150)
                 c.drawPath(star(cx, cy, r), fill)
             }
         }
