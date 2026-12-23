@@ -14,6 +14,7 @@ import android.os.Looper
 import android.provider.MediaStore
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -49,6 +50,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
 import kotlin.math.max
 import kotlinx.coroutines.suspendCancellableCoroutine
 
@@ -57,7 +59,13 @@ enum class FlashOpt(val label: String) { Mati("Mati"), Nyala("Nyala"), Auto("Aut
 /** Mati = tanpa HDR, Perangkat = ekstensi HDR bawaan HP, Software = gabungan 3 foto. */
 enum class HdrMode { Mati, Perangkat, Software }
 
-data class BindResult(val message: String?, val boundId: String?, val hdr: HdrMode)
+/** lensOk = true jika lensa yang diminta benar-benar dibuka (bukan sekadar didekati dengan zoom). */
+data class BindResult(
+    val message: String?,
+    val boundId: String?,
+    val hdr: HdrMode,
+    val lensOk: Boolean = true,
+)
 
 private suspend fun <T> ListenableFuture<T>.awaitResult(ctx: Context): T =
     suspendCancellableCoroutine { cont ->
@@ -80,6 +88,20 @@ private fun ImageProxy.toUpright(front: Boolean): Bitmap {
     return out
 }
 
+private class UseCases(
+    val preview: Preview,
+    val image: ImageCapture,
+    val recorder: Recorder,
+    val video: VideoCapture<Recorder>,
+)
+
+private class Attempt(
+    val selector: CameraSelector,
+    val ext: Int,
+    val physicalId: String?,
+    val lensOk: Boolean,
+)
+
 class CameraEngine(private val ctx: Context) {
 
     private val mainExec = ContextCompat.getMainExecutor(ctx)
@@ -91,21 +113,23 @@ class CameraEngine(private val ctx: Context) {
     private var camera: Camera? = null
     private var recording: Recording? = null
     private var lastBoundId: String? = null
+    private var flashOpt = FlashOpt.Auto
 
     val boundId: String? get() = lastBoundId
 
     private val resolution = ResolutionSelector.Builder()
         .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
         .build()
-    private val preview = Preview.Builder().setResolutionSelector(resolution).build()
-    private val imageCapture = ImageCapture.Builder()
+
+    private var recorder: Recorder = Recorder.Builder()
+        .setQualitySelector(QualitySelector.from(Quality.HIGHEST))
+        .build()
+    private var preview: Preview = Preview.Builder().setResolutionSelector(resolution).build()
+    private var imageCapture: ImageCapture = ImageCapture.Builder()
         .setResolutionSelector(resolution)
         .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
         .build()
-    private val recorder = Recorder.Builder()
-        .setQualitySelector(QualitySelector.from(Quality.HIGHEST))
-        .build()
-    private val videoCapture = VideoCapture.withOutput(recorder)
+    private var videoCapture: VideoCapture<Recorder> = VideoCapture.withOutput(recorder)
 
     fun createPreviewView(): PreviewView = PreviewView(ctx).apply {
         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -124,75 +148,115 @@ class CameraEngine(private val ctx: Context) {
             .addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == id } }
             .build()
 
-    /** Pasang kamera ke preview. lensId = ID kamera tertentu (kamera belakang), null = kamera utama. */
+    /** Bangun use case baru; physicalId dipakai untuk membuka lensa fisik (mis. ultra wide) dari kamera logis. */
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun buildUseCases(physicalId: String?): UseCases {
+        val rec = Recorder.Builder()
+            .setQualitySelector(QualitySelector.from(Quality.HIGHEST))
+            .build()
+        val pb = Preview.Builder().setResolutionSelector(resolution)
+        val ib = ImageCapture.Builder()
+            .setResolutionSelector(resolution)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+        val vb = VideoCapture.Builder(rec)
+        if (physicalId != null) {
+            Camera2Interop.Extender(pb).setPhysicalCameraId(physicalId)
+            Camera2Interop.Extender(ib).setPhysicalCameraId(physicalId)
+            Camera2Interop.Extender(vb).setPhysicalCameraId(physicalId)
+        }
+        return UseCases(pb.build(), ib.build(), rec, vb.build())
+    }
+
+    /**
+     * Pasang kamera ke preview.
+     * Urutan percobaan untuk lensa tertentu: buka lewat ID kamera, lalu lewat ID fisik pada kamera utama,
+     * lalu kamera utama biasa (lensOk = false, pemanggil memakai zoom).
+     */
     @OptIn(ExperimentalCamera2Interop::class)
     fun bind(
         owner: LifecycleOwner,
         view: PreviewView,
         front: Boolean,
-        lensId: String?,
+        lens: LensInfo?,
         hdr: Boolean,
         night: Boolean,
     ): BindResult {
         val p = provider ?: return BindResult("Kamera belum siap", null, HdrMode.Mati)
         p.unbindAll()
         recording = null
-        preview.setSurfaceProvider(view.surfaceProvider)
 
-        val base = when {
-            front -> CameraSelector.DEFAULT_FRONT_CAMERA
-            lensId != null -> selectorForId(lensId)
-            else -> CameraSelector.DEFAULT_BACK_CAMERA
-        }
         val fallback = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-
-        var msg: String? = null
         val wanted = when {
             night -> ExtensionMode.NIGHT
             hdr -> ExtensionMode.HDR
             else -> ExtensionMode.NONE
         }
-        val candidates = mutableListOf<Pair<CameraSelector, Boolean>>()
-        if (wanted != ExtensionMode.NONE) {
-            val m = ext
-            val usable = try { m != null && m.isExtensionAvailable(base, wanted) } catch (e: Exception) { false }
-            if (usable && m != null) {
-                candidates += Pair(m.getExtensionEnabledCameraSelector(base, wanted), true)
-            } else if (night) {
-                msg = "Mode malam bawaan tidak didukung di perangkat ini"
+        var msg: String? = null
+        val attempts = mutableListOf<Attempt>()
+
+        fun addAttempt(base: CameraSelector, physical: String?, lensOk: Boolean) {
+            if (wanted != ExtensionMode.NONE && physical == null) {
+                val m = ext
+                val usable = try { m != null && m.isExtensionAvailable(base, wanted) } catch (e: Exception) { false }
+                if (usable && m != null) {
+                    attempts += Attempt(m.getExtensionEnabledCameraSelector(base, wanted), wanted, null, lensOk)
+                } else if (night) {
+                    msg = "Mode malam bawaan tidak didukung di perangkat ini"
+                }
+            }
+            attempts += Attempt(base, ExtensionMode.NONE, physical, lensOk)
+        }
+
+        if (!front && lens != null) {
+            if (lens.openable) {
+                addAttempt(selectorForId(lens.cameraId), null, true)
+                addAttempt(fallback, lens.cameraId, true)
+            } else if (lens.parentId != null) {
+                addAttempt(selectorForId(lens.parentId), lens.cameraId, true)
             }
         }
-        candidates += Pair(base, false)
-        if (lensId != null) candidates += Pair(fallback, false)
+        addAttempt(fallback, null, lens == null || front)
 
-        for ((sel, isExt) in candidates) {
+        for (a in attempts) {
             try {
-                val cam = p.bindToLifecycle(owner, sel, preview, imageCapture, videoCapture)
+                val uc = buildUseCases(a.physicalId)
+                uc.preview.setSurfaceProvider(view.surfaceProvider)
+                val cam = p.bindToLifecycle(owner, a.selector, uc.preview, uc.image, uc.video)
+                preview = uc.preview
+                imageCapture = uc.image
+                recorder = uc.recorder
+                videoCapture = uc.video
                 camera = cam
                 lastBoundId = try { Camera2CameraInfo.from(cam.cameraInfo).cameraId } catch (e: Exception) { null }
                 val mode = when {
                     !hdr || night -> HdrMode.Mati
-                    isExt -> HdrMode.Perangkat
+                    a.ext == ExtensionMode.HDR -> HdrMode.Perangkat
                     else -> HdrMode.Software
                 }
                 softHdr = mode == HdrMode.Software && !front
-                return BindResult(msg, lastBoundId, mode)
+                applyFlash()
+                return BindResult(msg, lastBoundId, mode, a.lensOk)
             } catch (e: Exception) {
                 p.unbindAll()
             }
         }
-        return BindResult("Gagal membuka kamera", null, HdrMode.Mati)
+        return BindResult("Gagal membuka kamera", null, HdrMode.Mati, false)
     }
 
     @Volatile private var softHdr = false
 
     fun setFlash(opt: FlashOpt) {
-        imageCapture.flashMode = when (opt) {
+        flashOpt = opt
+        applyFlash()
+    }
+
+    private fun applyFlash() {
+        imageCapture.flashMode = when (flashOpt) {
             FlashOpt.Nyala -> ImageCapture.FLASH_MODE_ON
             FlashOpt.Auto -> ImageCapture.FLASH_MODE_AUTO
             else -> ImageCapture.FLASH_MODE_OFF
         }
-        camera?.cameraControl?.enableTorch(opt == FlashOpt.Senter)
+        camera?.cameraControl?.enableTorch(flashOpt == FlashOpt.Senter)
     }
 
     fun zoomRange(): Pair<Float, Float> {
@@ -208,6 +272,15 @@ class CameraEngine(private val ctx: Context) {
         val r = ratio.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
         cam.cameraControl.setZoomRatio(r)
         return r
+    }
+
+    /** Dekati panjang fokus tertentu lewat zoom pada kamera yang sedang aktif. */
+    fun zoomToMm(target: Int, lenses: List<LensInfo>) {
+        val base = lenses.firstOrNull { it.cameraId == lastBoundId }?.mm
+            ?: lenses.firstOrNull { it.cameraId == "0" }?.mm
+            ?: lenses.minByOrNull { abs(it.mm - 26) }?.mm
+            ?: return
+        setZoomRatio(target.toFloat() / base)
     }
 
     fun focusAt(view: PreviewView, x: Float, y: Float) {
@@ -295,12 +368,13 @@ class CameraEngine(private val ctx: Context) {
         val hi = Math.round(2f / step).coerceIn(range.lower, range.upper)
         val order = listOf(0, lo, hi).distinct()
         val frames = mutableListOf<Bitmap>()
-        val previousFlash = imageCapture.flashMode
-        imageCapture.flashMode = ImageCapture.FLASH_MODE_OFF
+        val capture = imageCapture
+        val previousFlash = capture.flashMode
+        capture.flashMode = ImageCapture.FLASH_MODE_OFF
 
         fun finish(error: String?) {
             cam.cameraControl.setExposureCompensationIndex(0)
-            imageCapture.flashMode = previousFlash
+            capture.flashMode = previousFlash
             if (error != null || frames.isEmpty()) {
                 onDone(null, error ?: "HDR gagal")
                 return
@@ -322,7 +396,7 @@ class CameraEngine(private val ctx: Context) {
             if (i >= order.size) { finish(null); return }
             cam.cameraControl.setExposureCompensationIndex(order[i]).addListener({
                 mainHandler.postDelayed({
-                    imageCapture.takePicture(mainExec, object : ImageCapture.OnImageCapturedCallback() {
+                    capture.takePicture(mainExec, object : ImageCapture.OnImageCapturedCallback() {
                         override fun onCaptureSuccess(image: ImageProxy) {
                             val bmp: Bitmap? = try { image.toUpright(false) } catch (e: Exception) { null } finally { image.close() }
                             if (bmp != null) frames += bmp
