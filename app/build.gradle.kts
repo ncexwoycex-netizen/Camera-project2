@@ -77,5 +77,9 @@ dependencies {
     implementation("androidx.camera:camera-video:$camerax")
     implementation("androidx.camera:camera-extensions:$camerax")
 
+    // pemisahan orang (cadangan) dan subjek umum untuk mode Potret
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    implementation("com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1")
+    // pengenal objek AI (makanan, tumbuhan, orang, dll)
+    implementation("com.google.mlkit:image-labeling:17.0.9")
 }
