@@ -20,7 +20,7 @@ data class LensInfo(
 
 object LensDetector {
 
-    /** Baca semua ID kamera belakang (termasuk ID fisik) dan ubah menjadi daftar lensa berurutan mm. */
+    /** Baca semua ID kamera belakang (termasuk ID fisik dan ID tersembunyi) menjadi daftar lensa berurutan mm. */
     fun detectBack(ctx: Context): List<LensInfo> {
         val mgr = ctx.getSystemService(Context.CAMERA_SERVICE) as CameraManager
         val topIds = mgr.cameraIdList.toSet()
@@ -35,6 +35,16 @@ object LensDetector {
                 val pch = try { mgr.getCameraCharacteristics(pid) } catch (e: Exception) { continue }
                 mmOf(pch)?.let { found += LensInfo(pid, it, pid in topIds, id) }
             }
+        }
+
+        // Beberapa HP menyembunyikan ID lensa dari daftar resmi, tetapi karakteristiknya masih bisa dibaca.
+        val firstBack = found.firstOrNull { it.openable }?.cameraId
+        for (i in 0..9) {
+            val id = i.toString()
+            if (id in topIds || found.any { it.cameraId == id }) continue
+            val ch = try { mgr.getCameraCharacteristics(id) } catch (e: Throwable) { continue }
+            if (ch.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+            mmOf(ch)?.let { found += LensInfo(id, it, false, firstBack) }
         }
 
         // satu lensa per kelompok mm yang berdekatan; utamakan ID yang bisa dibuka langsung
