@@ -36,12 +36,19 @@ object SceneDetector {
 
     private val words: Map<SceneType, List<String>> = mapOf(
         SceneType.Orang to listOf("person", "people", "face", "selfie", "smile", "skin", "hair", "beard", "human", "child", "crowd"),
-        SceneType.Makanan to listOf("food", "dish", "cuisine", "meal", "fruit", "vegetable", "drink", "dessert", "cake", "pizza", "coffee", "beverage", "ingredient", "baked", "snack"),
+        SceneType.Makanan to listOf("food", "dish", "cuisine", "meal", "fruit", "vegetable", "dessert", "cake", "pizza", "coffee", "beverage"),
         SceneType.Tumbuhan to listOf("plant", "flower", "tree", "leaf", "grass", "garden", "flora", "petal", "shrub"),
         SceneType.Hewan to listOf("dog", "cat", "bird", "animal", "pet", "fish", "mammal", "wildlife", "insect", "horse"),
-        SceneType.Pemandangan to listOf("sky", "mountain", "sea", "beach", "sunset", "cloud", "lake", "landscape", "ocean", "horizon", "sunrise", "water", "field"),
-        SceneType.Bangunan to listOf("building", "city", "skyscraper", "architecture", "tower", "house", "bridge", "street", "road", "urban"),
+        SceneType.Pemandangan to listOf("sky", "mountain", "sea", "beach", "sunset", "cloud", "lake", "landscape", "ocean", "horizon", "sunrise"),
+        SceneType.Bangunan to listOf("building", "city", "skyscraper", "architecture", "tower", "bridge", "urban"),
         SceneType.Teks to listOf("text", "document", "paper", "font", "handwriting", "book", "poster"),
+    )
+
+    /** Skor minimum per jenis. Makanan dibuat ketat agar benda berwarna cerah tidak salah dikenali. */
+    private val minScore: Map<SceneType, Float> = mapOf(
+        SceneType.Makanan to 0.85f,
+        SceneType.Tumbuhan to 0.65f,
+        SceneType.Teks to 0.7f,
     )
 
     /** Panggil dari thread latar belakang (memblokir sampai selesai). */
@@ -60,7 +67,9 @@ object SceneDetector {
                 if (ws.any { t.contains(it) }) score[type] = (score[type] ?: 0f) + l.confidence
             }
         }
-        val best = score.maxByOrNull { it.value }
-        return if (best != null && best.value >= 0.5f) best.key else SceneType.Umum
+        val best = score
+            .filter { (type, s) -> s >= (minScore[type] ?: 0.5f) }
+            .maxByOrNull { it.value }
+        return best?.key ?: SceneType.Umum
     }
 }
