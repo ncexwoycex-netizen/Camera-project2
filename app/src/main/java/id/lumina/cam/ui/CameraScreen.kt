@@ -63,6 +63,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -83,6 +84,7 @@ import id.lumina.cam.camera.LensDetector
 import id.lumina.cam.camera.LensInfo
 import id.lumina.cam.effects.BokehShape
 import id.lumina.cam.effects.ColorLook
+import id.lumina.cam.effects.LiveBokeh
 import id.lumina.cam.effects.PortraitCfg
 import id.lumina.cam.effects.SceneDetector
 import id.lumina.cam.effects.SceneType
@@ -184,6 +186,7 @@ private fun CameraContent() {
     var zoomMin by remember { mutableFloatStateOf(1f) }
     var zoomMax by remember { mutableFloatStateOf(1f) }
     var focusPoint by remember { mutableStateOf<Offset?>(null) }
+    var liveOverlay by remember { mutableStateOf<ImageBitmap?>(null) }
 
     // inisialisasi kamera + deteksi lensa (ID kamera -> mm)
     LaunchedEffect(Unit) {
@@ -257,6 +260,22 @@ private fun CameraContent() {
             if (bmp != null) {
                 aiScene = withContext(Dispatchers.Default) { SceneDetector.detect(bmp) }
             }
+        }
+    }
+
+    // Bokeh langsung: tiap bingkai pratinjau diolah menjadi lapisan latar buram di atas pratinjau
+    LaunchedEffect(mode, ready) {
+        if (mode != Mode.Potret || !ready) { liveOverlay = null; return@LaunchedEffect }
+        while (true) {
+            if (!switching) {
+                val frame = previewView.bitmap
+                if (frame != null) {
+                    val s = strength
+                    val out = withContext(Dispatchers.Default) { LiveBokeh.render(frame, s) }
+                    liveOverlay = out.asImageBitmap()
+                }
+            }
+            delay(40)
         }
     }
 
@@ -340,6 +359,17 @@ private fun CameraContent() {
                 .background(Color(0xFF1C1A2B))
         ) {
             AndroidView(factory = { previewView }, modifier = Modifier.fillMaxSize().alpha(previewAlpha))
+
+            // lapisan bokeh langsung (hanya mode Potret): latar buram, subjek transparan
+            val overlay = liveOverlay
+            if (mode == Mode.Potret && overlay != null) {
+                Image(
+                    bitmap = overlay,
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize().alpha(previewAlpha),
+                    contentScale = ContentScale.FillBounds,
+                )
+            }
 
             if (grid) GridOverlay()
 
@@ -524,7 +554,7 @@ private fun CameraContent() {
             appendLine("Lensa terdeteksi:")
             if (lenses.isEmpty()) appendLine("  (tidak ada)")
             lenses.forEach {
-                appendLine("  ID ${it.cameraId} = ${it.mm} mm" + if (!it.openable) " (lensa fisik)" else "")
+                appendLine("  ID ${it.cameraId} = ${it.mm} mm" + if (!it.openable) " (lensa fisik/tersembunyi)" else "")
             }
             appendLine("Kamera aktif: ID ${engine.boundId ?: "?"}")
             append(
